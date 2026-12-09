@@ -1,0 +1,23 @@
+name: Diffmagic consumer test
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "src/**/*.java"
+
+permissions:
+  contents: read
+
+jobs:
+  diffmagic:
+    if: github.event.before != '0000000000000000000000000000000000000000'
+    permissions:
+      contents: read
+    uses: etbrem/diffmagic-gitflow/.github/workflows/run-diffmagic.yml@542e5f204b819a44c5e47e5ba9749fe50f6fde13
+    with:
+      source_repository: ${{ github.repository }}
+      before: ${{ github.event.before }}
+      after: ${{ github.sha }}
+      artifact_prefix: push-${{ github.run_number }}-a${{ github.run_attempt }}
