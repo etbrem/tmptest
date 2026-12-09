@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - "src/**/*.java"
+      - "core/src/main/java/**/*.java"
 
 permissions:
   contents: read
