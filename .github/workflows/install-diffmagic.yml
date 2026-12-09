@@ -408,3 +408,5 @@ jobs:
           echo "Artifact name: $ARTIFACT_NAME"
           echo "Local staging directory: $ARTIFACT_PATH"
           echo "Uploaded GitHub Actions artifact: $RUN_URL"
+
+# Consumer-local bootstrap: populate this repository's Actions caches before calling run-diffmagic.yml.
