@@ -1,0 +1,410 @@
+name: Validate public Diffmagic installation
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_kafka:
+        description: Run the Kafka example after building
+        type: boolean
+        default: true
+        required: true
+      artifact_prefix:
+        description: Optional artifact-name prefix (1-32 letters, digits or hyphens)
+        type: string
+        required: false
+        default: ""
+  push:
+    paths:
+      - "pom.xml"
+      - ".github/workflows/install-diffmagic.yml"
+      - ".github/scripts/stage-diffmagic-artifact.sh"
+      - ".github/scripts/test-stage-diffmagic-artifact.py"
+      - ".github/scripts/materialize.py"
+      - ".github/scripts/test-materialize.py"
+      - ".github/scripts/test-run-workflow-cache.py"
+      - ".github/workflows/run-diffmagic.yml"
+      - ".github/workflows/diffmagic-issue-comment.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: diffmagic-install-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-smoke-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      artifact_name: ${{ steps.stage-artifact.outputs.artifact_name }}
+      artifact_path: ${{ steps.stage-artifact.outputs.artifact_path }}
+      artifact_run_url: ${{ steps.stage-artifact.outputs.artifact_run_url }}
+    steps:
+      - name: Checkout Gitflow repository (workflow, tests and authoritative Maven POM)
+        uses: actions/checkout@v4
+
+      - name: Test GitHub input materialization
+        run: python3 .github/scripts/test-materialize.py
+
+      - name: Test reusable workflow cache-hit and cache-miss contract
+        run: python3 .github/scripts/test-run-workflow-cache.py
+
+      - name: Smoke-test live before/after commit comparison (empty diff)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          temp="$(mktemp -d)"
+          trap 'rm -rf "$temp"' EXIT
+          sha=e726e9a64ebe5a889d9015d28ce3e6665394c279
+          python3 .github/scripts/materialize.py --before "$sha" --after "$sha" --source-repository Bitroix1/change_viewer --output-root "$temp/Files" > "$temp/materialization.json"
+          python3 - "$temp" <<'PY'
+          import json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          data = json.loads((root / "materialization.json").read_text())
+          assert data["mode"] == "changed-files"
+          assert data["statistics"]["changed_paths"] == 0
+          assert data["statistics"]["lhs_files"] == 0
+          assert data["statistics"]["rhs_files"] == 0
+          assert not list((root / "Files/lhs").iterdir())
+          assert not list((root / "Files/rhs").iterdir())
+          print("Live commit-pair materialization passed: empty diff, zero blob downloads.")
+          PY
+
+      - name: Smoke-test live before/after changed-only materialization
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          temp="$(mktemp -d)"
+          trap 'rm -rf "$temp"' EXIT
+          before=5ab9e75d20fa1fe26bf6e1245e67b093408482fc
+          after=04a7dc85b080938edd577fe30be27f1ecc0a1858
+          python3 .github/scripts/materialize.py --before "$before" --after "$after" --source-repository etbrem/diffmagic-gitflow --output-root "$temp/Files" > "$temp/materialization.json"
+          python3 - "$temp" <<'PY'
+          import json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          data = json.loads((root / "materialization.json").read_text())
+          stats = data["statistics"]
+          assert stats["changed_paths"] == 2, stats
+          assert stats["changes_by_status"] == {"added": 1, "modified": 1}, stats
+          assert stats["lhs_files"] == 1 and stats["rhs_files"] == 2, stats
+          lhs = [p.relative_to(root / "Files/lhs").as_posix() for p in (root / "Files/lhs").rglob("*") if p.is_file()]
+          rhs = [p.relative_to(root / "Files/rhs").as_posix() for p in (root / "Files/rhs").rglob("*") if p.is_file()]
+          assert lhs == [".github/scripts/materialize.py"], lhs
+          assert set(rhs) == {".github/scripts/materialize.py", ".github/workflows/validate-run-diffmagic.yml"}, rhs
+          print("Live changed-only comparison passed: one modified file on both sides, one addition on RHS, no unchanged files fetched.")
+          PY
+
+      - name: Smoke-test directory URL with a slash-containing branch ref
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          temp="$(mktemp -d)"
+          trap 'rm -rf "$temp"' EXIT
+          url="https://github.com/etbrem/diffmagic-gitflow/tree/gitflow/issue-comment-bootstrap/.github/scripts"
+          python3 .github/scripts/materialize.py --lhs "$url" --rhs "$url" --source-repository etbrem/diffmagic-gitflow --output-root "$temp/Files" > "$temp/materialization.json"
+          # The URL names a fixed branch, so the expected revision is that branch's
+          # current head, not GITHUB_SHA (which differs on main and merge commits).
+          expected_sha="$(gh api repos/etbrem/diffmagic-gitflow/git/ref/heads/gitflow/issue-comment-bootstrap --jq .object.sha)"
+          python3 - "$temp" "$expected_sha" <<'PY'
+          import json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          expected_sha = sys.argv[2]
+          data = json.loads((root / "materialization.json").read_text())
+          assert data["mode"] == "independent-snapshots"
+          lhs, rhs = data["statistics"]["lhs"], data["statistics"]["rhs"]
+          assert lhs["ref"] == rhs["ref"] == "gitflow/issue-comment-bootstrap"
+          assert lhs["revision"] == rhs["revision"] == expected_sha
+          assert lhs["files"] == rhs["files"] > 0
+          assert (root / "Files/lhs/materialize.py").is_file()
+          assert (root / "Files/rhs/materialize.py").is_file()
+          print(f"Slash-containing ref materialized {lhs['files']} files per side at {expected_sha}.")
+          PY
+
+      - name: Test deterministic artifact staging helper
+        run: python3 .github/scripts/test-stage-diffmagic-artifact.py
+
+      - name: Install system prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git curl build-essential pkg-config libssl-dev python3 python3-pip python3-networkx maven
+
+      - name: Set up Java 21 and Maven dependency cache
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Install Rust 1.75.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.75.0"
+
+      # Resolve the branch head without cloning or checking out the repository.
+      # The returned commit SHA is also the complete source/build-input identity
+      # for the Difftastic cache key.
+      - name: Resolve exact public source revisions
+        id: source-revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          difftastic_revision="$(git ls-remote https://github.com/peleghila/difftastic_for_diffmagic.git refs/heads/diffmagic | awk 'NR == 1 { print $1 }')"
+          test -n "$difftastic_revision"
+          java_revision="aa35f2546c879a247102c7b7365a818cab32f572"
+          # Preserve the existing cache entry for this exact audited source commit.
+          # Any other commit gets a distinct fingerprint and therefore a cold build.
+          if [ "$difftastic_revision" = "c83b1885c57b4fa3ff568e78a789f1ec072904dd" ]; then
+            difftastic_cache_fingerprint="24bcd2baceadf646e19b0120ea9efe62b6a62676e7c1913addbc1cd5c030c394"
+          else
+            difftastic_cache_fingerprint="source-$difftastic_revision"
+          fi
+          echo "difftastic_revision=$difftastic_revision" >> "$GITHUB_OUTPUT"
+          echo "difftastic_cache_fingerprint=$difftastic_cache_fingerprint" >> "$GITHUB_OUTPUT"
+          echo "java_revision=$java_revision" >> "$GITHUB_OUTPUT"
+          echo "Difftastic diffmagic branch: $difftastic_revision"
+          echo "Java source revision: $java_revision"
+
+      - name: Record Maven tool version for cache identity
+        id: maven-version
+        run: |
+          version="$(mvn -version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-')"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Maven cache toolchain component: $version"
+
+      # Create only the cache destination directories. No upstream source tree is
+      # checked out before these caches are restored.
+      - name: Prepare build-cache destinations
+        run: |
+          mkdir -p Diffmagic/difftastic_for_diffmagic/target/release
+          mkdir -p Diffmagic/diffmagic/diffmagicmaven/target/classes
+
+      - name: Restore customized Difftastic release binary
+        id: difftastic-cache
+        uses: actions/cache@v4
+        with:
+          path: Diffmagic/difftastic_for_diffmagic/target/release/difft
+          key: ${{ runner.os }}-${{ runner.arch }}-difftastic-release-v1-rust-1.75.0-${{ steps.source-revisions.outputs.difftastic_revision }}-${{ steps.source-revisions.outputs.difftastic_cache_fingerprint }}
+
+      - name: Report Difftastic build-cache result
+        env:
+          CACHE_HIT: ${{ steps.difftastic-cache.outputs.cache-hit }}
+          CACHE_KEY: ${{ steps.difftastic-cache.outputs.cache-primary-key }}
+        run: |
+          if [ "$CACHE_HIT" = "true" ]; then
+            echo "Difftastic cache HIT for source ${{ steps.source-revisions.outputs.difftastic_revision }}"
+          else
+            echo "Difftastic cache MISS: $CACHE_KEY; source checkout and release build required"
+          fi
+
+      # The Rust checkout exists only on a cache miss. Fetch the exact SHA that
+      # was used to compute the key, then verify it before building.
+      - name: Checkout Difftastic source on cache miss
+        if: steps.difftastic-cache.outputs.cache-hit != 'true'
+        env:
+          SOURCE_REVISION: ${{ steps.source-revisions.outputs.difftastic_revision }}
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_WORKSPACE/Diffmagic/difftastic_for_diffmagic"
+          git -C "$repo" init
+          git -C "$repo" remote add origin https://github.com/peleghila/difftastic_for_diffmagic.git
+          git -C "$repo" fetch --depth=1 origin "$SOURCE_REVISION"
+          git -C "$repo" checkout --detach FETCH_HEAD
+          test "$(git -C "$repo" rev-parse HEAD)" = "$SOURCE_REVISION"
+
+      - name: Build customized Difftastic
+        if: steps.difftastic-cache.outputs.cache-hit != 'true'
+        working-directory: Diffmagic/difftastic_for_diffmagic
+        run: cargo build --release
+
+      - name: Validate cached or freshly built Difftastic binary
+        working-directory: Diffmagic/difftastic_for_diffmagic
+        run: |
+          test -x target/release/difft
+          ./target/release/difft --version
+
+      # The Java cache is keyed by the exact Java source commit, the authoritative
+      # POM in this repository, JDK and Maven versions. No source checkout is
+      # needed when the exact compiled-output cache is available.
+      - name: Restore Maven compiled outputs
+        id: maven-build-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            Diffmagic/diffmagic/diffmagicmaven/target/classes
+            Diffmagic/diffmagic/diffmagicmaven/cp.txt
+          key: ${{ runner.os }}-maven-build-v1-java-21-${{ hashFiles('pom.xml') }}-${{ hashFiles('pom.xml') }}-537c593de0d0445b8209e0d117db79f6dbcf4dcaf9ccc11d5aa6fcb7cb4f2dde-${{ hashFiles('pom.xml') }}--${{ steps.source-revisions.outputs.java_revision }}-${{ steps.maven-version.outputs.version }}
+
+      - name: Report Maven build-cache result
+        env:
+          CACHE_HIT: ${{ steps.maven-build-cache.outputs.cache-hit }}
+          CACHE_KEY: ${{ steps.maven-build-cache.outputs.cache-primary-key }}
+        run: |
+          if [ "$CACHE_HIT" = "true" ]; then
+            echo "Maven compiled-output cache HIT for source ${{ steps.source-revisions.outputs.java_revision }}"
+            test -s Diffmagic/diffmagic/diffmagicmaven/cp.txt
+            test -s Diffmagic/diffmagic/diffmagicmaven/target/classes/Main.class
+          else
+            echo "Maven compiled-output cache MISS: $CACHE_KEY; source checkout and Maven build required"
+          fi
+
+      # Only the Maven project directory is sparsely checked out, and only when
+      # compiled outputs are absent. The cache destination already exists.
+      - name: Checkout Java source on cache miss
+        if: steps.maven-build-cache.outputs.cache-hit != 'true'
+        env:
+          SOURCE_REVISION: ${{ steps.source-revisions.outputs.java_revision }}
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_WORKSPACE/Diffmagic/diffmagic"
+          git -C "$repo" init
+          git -C "$repo" remote add origin https://github.com/Bitroix1/diffmagic.git
+          git -C "$repo" sparse-checkout init --cone
+          git -C "$repo" sparse-checkout set diffmagicmaven
+          git -C "$repo" fetch --depth=1 origin "$SOURCE_REVISION"
+          git -C "$repo" checkout --detach FETCH_HEAD
+          test "$(git -C "$repo" rev-parse HEAD)" = "$SOURCE_REVISION"
+
+      - name: Install authoritative Maven POM
+        run: |
+          install -D -m 0644 "$GITHUB_WORKSPACE/pom.xml" "$GITHUB_WORKSPACE/Diffmagic/diffmagic/diffmagicmaven/pom.xml"
+          cmp "$GITHUB_WORKSPACE/pom.xml" "$GITHUB_WORKSPACE/Diffmagic/diffmagic/diffmagicmaven/pom.xml"
+
+      - name: Build Java/Maven project
+        if: steps.maven-build-cache.outputs.cache-hit != 'true'
+        working-directory: Diffmagic/diffmagic/diffmagicmaven
+        run: mvn -B -q package dependency:build-classpath -Dmdep.outputFile=cp.txt
+
+      - name: Validate cached or freshly built Java outputs
+        working-directory: Diffmagic/diffmagic/diffmagicmaven
+        run: |
+          test -s target/classes/Main.class
+          test -s cp.txt
+
+      # The semantic pipeline needs three small runtime scripts, not their full
+      # repositories. Fetch each script at the same immutable source revisions
+      # used for the compiled-product caches.
+      - name: Assemble minimal Diffmagic runtime
+        env:
+          DIFFTASTIC_REVISION: ${{ steps.source-revisions.outputs.difftastic_revision }}
+          JAVA_REVISION: ${{ steps.source-revisions.outputs.java_revision }}
+        run: |
+          set -euo pipefail
+          mkdir -p Diffmagic/difftastic_for_diffmagic/Files
+          mkdir -p Diffmagic/diffmagic
+          curl --fail --silent --show-error --location \
+            "https://raw.githubusercontent.com/peleghila/difftastic_for_diffmagic/$DIFFTASTIC_REVISION/diffmagic.sh" \
+            -o Diffmagic/difftastic_for_diffmagic/diffmagic.sh
+          curl --fail --silent --show-error --location \
+            "https://raw.githubusercontent.com/Bitroix1/diffmagic/$JAVA_REVISION/novel_components.py" \
+            -o Diffmagic/diffmagic/novel_components.py
+          curl --fail --silent --show-error --location \
+            "https://raw.githubusercontent.com/Bitroix1/diffmagic/$JAVA_REVISION/precompute_diffs.py" \
+            -o Diffmagic/diffmagic/precompute_diffs.py
+          chmod +x Diffmagic/difftastic_for_diffmagic/diffmagic.sh
+          ln -sfn difftastic_for_diffmagic Diffmagic/difftastic
+          test -s Diffmagic/difftastic_for_diffmagic/diffmagic.sh
+          test -s Diffmagic/diffmagic/novel_components.py
+          test -s Diffmagic/diffmagic/precompute_diffs.py
+          # Preserve the known upstream hardcoded WSL JSON path workaround.
+          sudo mkdir -p /mnt/c/Users/Bitroix/Desktop/Technion/Diff
+          sudo ln -sfn "$GITHUB_WORKSPACE/Diffmagic/difftastic" /mnt/c/Users/Bitroix/Desktop/Technion/Diff/difftastic
+
+      - name: Fetch only the pinned change_viewer examples
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/Bitroix1/change_viewer.git change_viewer-examples
+          git -C change_viewer-examples sparse-checkout init --cone
+          git -C change_viewer-examples sparse-checkout set diff-files
+          git -C change_viewer-examples checkout --detach e726e9a64ebe5a889d9015d28ce3e6665394c279
+          test -d change_viewer-examples/diff-files/0-kafka/lhs
+          test -d change_viewer-examples/diff-files/0-kafka/rhs
+          test ! -e change_viewer-examples/.gitmodules || echo "change_viewer has .gitmodules; no submodules were initialized"
+
+      - name: Record toolchain, source and cache provenance
+        run: |
+          {
+            echo "## Toolchain"
+            java -version 2>&1
+            mvn -version
+            python3 --version
+            rustc --version
+            cargo --version
+            diff --version | head -n 1
+            echo "## Build cache"
+            echo "Difftastic cache hit: ${{ steps.difftastic-cache.outputs.cache-hit == 'true' }}"
+            echo "Maven compiled-output cache hit: ${{ steps.maven-build-cache.outputs.cache-hit == 'true' }}"
+            echo "## Source revisions"
+            echo "Difftastic diffmagic branch: ${{ steps.source-revisions.outputs.difftastic_revision }}"
+            echo "Java source: ${{ steps.source-revisions.outputs.java_revision }}"
+            echo "change_viewer fixture: e726e9a64ebe5a889d9015d28ce3e6665394c279"
+          } | tee "$GITHUB_WORKSPACE/installation-provenance.txt"
+
+      - name: Run Kafka semantic pipeline
+        if: github.event_name == 'push' || inputs.run_kafka
+        working-directory: Diffmagic
+        shell: bash
+        run: |
+          set -euo pipefail
+          FILES=difftastic/Files
+          rm -rf "$FILES/lhs" "$FILES/rhs"
+          generated_outputs=(lhs.json rhs.json result.txt log.txt diff_components.json diff_nodes.json precomputed_diffs.json)
+          for name in "${generated_outputs[@]}"; do
+            rm -f "$FILES/$name"
+          done
+          cp -a "$GITHUB_WORKSPACE/change_viewer-examples/diff-files/0-kafka/lhs" "$FILES/"
+          cp -a "$GITHUB_WORKSPACE/change_viewer-examples/diff-files/0-kafka/rhs" "$FILES/"
+
+          test -n "$(find "$FILES/lhs" -type f -name '*.java' -print -quit)"
+          test -n "$(find "$FILES/rhs" -type f -name '*.java' -print -quit)"
+          find "$FILES/lhs" -type f | sort
+          find "$FILES/rhs" -type f | sort
+
+          cd diffmagic/diffmagicmaven
+          mvn -B -q exec:java
+
+      - name: Verify exact pipeline outputs and stage artifact
+        id: stage-artifact
+        if: github.event_name == 'push' || inputs.run_kafka
+        shell: bash
+        env:
+          FILES_DIR: ${{ github.workspace }}/Diffmagic/difftastic_for_diffmagic/Files
+          DIFFMAGIC_ROOT: ${{ github.workspace }}/Diffmagic
+          FIXTURE_ROOT: ${{ github.workspace }}/change_viewer-examples
+          PROVENANCE_FILE: ${{ github.workspace }}/installation-provenance.txt
+          ARTIFACT_PREFIX: ${{ inputs.artifact_prefix }}
+          STAGING_PARENT: ${{ github.workspace }}/artifact-staging
+        run: bash .github/scripts/stage-diffmagic-artifact.sh
+
+      - name: Upload verified Diffmagic artifact
+        if: steps.stage-artifact.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.stage-artifact.outputs.artifact_name }}
+          path: ${{ steps.stage-artifact.outputs.artifact_path }}
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 6
+
+      - name: Report uploaded artifact
+        if: steps.stage-artifact.outcome == 'success'
+        env:
+          ARTIFACT_NAME: ${{ steps.stage-artifact.outputs.artifact_name }}
+          ARTIFACT_PATH: ${{ steps.stage-artifact.outputs.artifact_path }}
+          RUN_URL: ${{ steps.stage-artifact.outputs.artifact_run_url }}
+        run: |
+          {
+            echo "## Diffmagic artifact uploaded"
+            echo
+            printf -- '- **Artifact:** \140%s\140\n' "$ARTIFACT_NAME"
+            printf -- '- **Local staging directory:** \140%s\140\n' "$ARTIFACT_PATH"
+            printf -- '- **GitHub Actions run:** %s\n' "$RUN_URL"
+            echo "- **Retention:** 30 days"
+            echo
+            echo "The local staging directory is runner-local. The uploaded artifact is attached to this workflow run."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Artifact name: $ARTIFACT_NAME"
+          echo "Local staging directory: $ARTIFACT_PATH"
+          echo "Uploaded GitHub Actions artifact: $RUN_URL"
