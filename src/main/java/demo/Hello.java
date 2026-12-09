@@ -6,6 +6,10 @@ public final class Hello {
     }
 
     public int version() {
-        return 2;
+        return 3;
+    }
+
+    public boolean isReady() {
+        return true;
     }
 }
